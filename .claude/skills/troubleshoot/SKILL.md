@@ -1,109 +1,165 @@
 ---
 name: troubleshoot
 description: |
-  Diagnose and plan fixes for errors/bugs with Codex-first multi-agent collaboration (Codex + Opus 4.6 + Agent Teams).
-  Codex CLI is consulted in EVERY phase for deep code reasoning, hypothesis evaluation, and fix validation.
-  Phase 1: Error reproduction & context gathering (Opus subagent 1M context + Codex initial analysis + Claude user interaction).
-  Phase 2: Parallel diagnosis (Agent Teams: Root Cause Analyst [Codex-driven] + Impact Investigator [Opus + Codex risk analysis]).
-  Phase 3: Fix plan synthesis, Codex validation & user approval.
-  Fix implementation is handled separately by /team-implement.
+  Diagnose a non-obvious error or bug and plan its fix: reproduce it with repro.py, trace the root cause and blast radius, and produce a checked fix plan for user approval. Use when the root cause is unclear; fix obvious one-file bugs directly. Implementing the approved plan is a separate step (/team-execute).
 metadata:
-  short-description: Codex-first error/bug diagnosis with Agent Teams (Diagnosis phase)
+  short-description: Reproduce, diagnose, and plan the fix for a non-obvious bug (diagnosis phase)
 ---
 
 # Troubleshoot
 
-**Codex-first error/bug diagnosis skill leveraging Codex deep reasoning, Opus 1M context, and Agent Teams.**
-
-## Overview
-
-This skill handles the diagnosis phases (Phase 1-3) with a **Codex-first approach**: Codex CLI is consulted proactively in every phase for pattern recognition, hypothesis evaluation, root cause reasoning, and fix validation. Fix implementation is done via `/team-implement`, and review via `/team-review`.
+Turns a failure whose cause is not obvious into an evidenced root cause and a
+fix plan the user approves. Fix implementation and its review run afterwards
+through `/team-execute`. For an obvious single-file bug, skip this skill and fix
+it directly.
 
 ```
 /troubleshoot <error description>   <- This skill (diagnosis & fix planning)
     | After approval
-/team-implement                     <- Parallel fix implementation
+/team-execute                       <- Parallel fix implementation (Phase 1)
     | After completion
-/team-review                        <- Parallel review (regression check)
+    Phase 2 REVIEW                  <- Parallel review (regression check)
 ```
 
-## Workflow
+## Done When
 
-```
-Phase 1: REPRODUCE & UNDERSTAND (Opus 1M context + Codex Initial Analysis + Claude Lead)
-  Opus subagent analyzes the error context, Codex generates initial hypotheses,
-  Claude gathers details from the user
-    |
-Phase 2: DIAGNOSE (Agent Teams -- Parallel, Codex-driven)
-  Root Cause Analyst (Codex mandatory) <-> Impact Investigator (Opus + Codex) communicate bidirectionally
-  Both teammates consult Codex for deep reasoning throughout analysis
-    |
-Phase 3: FIX PLAN & APPROVE (Codex Validation + Claude Lead + User)
-  Integrate diagnosis results, validate fix plan with Codex, get user approval
-```
+- The failure was reproduced with `repro.py`, or the diagnosis says why it
+  could not be and keeps supported findings apart from hypotheses.
+- The root cause -- defect, location, trigger condition -- is supported by
+  evidence, not inferred from the symptom. If it could not be proven, the
+  surviving hypotheses are narrowed and the next decisive check is named.
+- The fix plan passed the Phase 3 plan check, `{paths.diagnosis}` passed its
+  structural validation, the bug context is in `.claude/STATE.md`, and the user
+  has approved or redirected the plan.
+
+## When Codex Adds Value
+
+The lead (or the teammate that owns a thread) does the tracing, hypothesis
+testing, and fix design itself. A Codex consult is a full round trip -- Codex
+re-reads the context and its answer still has to be checked -- so it pays when
+an independent model is likely to catch what you would miss:
+
+- the root cause resists your own investigation: hypotheses survive the
+  tracing, or the evidence conflicts;
+- the failure is non-local -- concurrency, async ordering, state shared across
+  modules -- where a second line of reasoning catches what one misses;
+- the fix carries regression risk you cannot bound: many callers, implicit
+  contracts, persisted data;
+- the user asked for Codex.
+
+Write the prompt to a file, then invoke the wrapper with `--sandbox read-only`:
+every consult in this skill is analysis; the fix is implemented later.
+
+`.claude/skills/_shared/codex_consult.py` exits 0 when Codex answered normally, 2 if the Codex CLI is not installed, 3 if Codex failed or timed out -- check the JSON `ok` field and read `response_file` for the answer (`error`/`stderr_file` explain a failure). Every Codex consultation in this skill follows this same write-prompt-then-invoke pattern. Exit 2 or 3 does not block the diagnosis: do that analysis yourself and note that the consult did not run. Flags, sandbox modes, and the CLI version note are in the codex-system skill.
 
 ---
 
-## Phase 1: REPRODUCE & UNDERSTAND (Opus Subagent + Codex + Claude Lead)
+## Phase 1: Reproduce & Understand
 
-**Reproduce the error and gather full context with Opus subagent's 1M context, then consult Codex for initial hypothesis generation, while Claude interacts with the user.**
+### Step 0: Resolve Workspace
 
-> Main orchestrator context is precious. Large-scale error context analysis is delegated to Opus subagent (1M context).
-> Codex is consulted early for pattern recognition and hypothesis generation.
+Resolve this bug's deterministic workspace once. The title becomes file and directory names, so give it a short English descriptor of the bug -- not the user's raw wording, which the Language Protocol keeps out of paths:
+
+```bash
+python3 .claude/skills/_shared/workspace.py --skill troubleshoot --title "{short English title}" --create
+```
+
+This prints one JSON object: `slug`, `team_name`, and `paths` (`bug_report`, `context`, `root_cause`, `impact`, `diagnosis`, `state_input`, `team_dir`). Exit 0 resolved/created; 1 bad args; 2 applies only to `--verify` (used later in Phase 3); 3 the workspace directories could not be created. Use `{slug}`, `{team_name}`, and every `paths.*` value from this JSON verbatim for the rest of this skill -- do not re-derive them by hand in a later phase.
 
 ### Step 1: Gather Error Details from User
 
-Ask the user to provide:
+Ask the user for whatever the request does not already give: the full error
+message or stack trace, reproduction steps, expected versus actual behavior,
+the environment (OS, runtime and dependency versions), and recent changes
+before the error appeared, if known.
 
-1. **Error message / stack trace**: Full error output
-2. **Reproduction steps**: How to trigger the error
-3. **Expected vs actual behavior**: What should happen vs what happens
-4. **Environment**: OS, Python version, dependency versions
-5. **Recent changes**: What changed before the error appeared (if known)
+### Step 2: Reproduce & Capture Context (repro.py)
 
-### Step 2: Reproduce & Analyze with Opus Subagent
+First run the bundled script for the **mechanical** capture — it runs the failing
+command under a deadline, records stdout/stderr/exit code + extracted traceback
+to a log file keyed by `--label`, and gathers recent git history (plus optional
+last-commit context for a stack-trace file):
 
-Use a general-purpose subagent (Opus) to reproduce and analyze:
+```bash
+python3 .claude/skills/troubleshoot/repro.py "<repro-command>" \
+  --label {slug}-initial [--file <path-from-stack-trace>] [--timeout 120]
+```
+
+Pass `--label {slug}-initial` here: the log path is
+`.claude/logs/troubleshoot-repro-{label}.log` and an unlabelled run reuses one
+shared file, so the Phase 3 fix-verification run (Phase 3 Step 2, task 3) would
+otherwise overwrite the original failure evidence this whole diagnosis rests on.
+
+Exit codes: `0` capture completed; `1` bad arguments (including an unusable
+`--label` or `--bisect-good` ref, checked *before* the command runs); `2` the
+observed exit code differs from `--expect-exit` (not used in Phase 1); `3` the
+repro command timed out or the log could not be written. A failing repro command
+is the expected case and is still exit `0` — its result is the JSON `exit_code`.
+
+Read the JSON fields: `exit_code`, `timed_out`, `stdout_tail`, `stderr_tail`,
+`traceback`, `traceback_format`, `git_available`, `git_error`, `recent_commits`,
+`blame`, `blame_error`, `bisect`, `log_file`, `artifacts`. Two fields exist to
+stop a null being over-read: `traceback` is only extracted for CPython
+tracebacks (`traceback_format: "python"`), so `null` there means "no *Python*
+traceback" — a Node/Go/pytest-assertion stack is in `stderr_tail`. And
+`git_available: false` with a `git_error` means history could not be read at
+all; that is not the same as "no relevant recent history".
+
+On `timed_out: true` (exit 3) the command has no usable result: raise the
+`--timeout`, narrow the repro command, or treat the hang itself as the bug —
+do not proceed as if the capture succeeded.
+
+To scope a regression, add `--bisect-good <last-known-good-ref>`. It reports the
+`bisect` object (`candidate_commits`, `candidate_count`, `path_filter`,
+`bisect_command`) — the commits an actual `git bisect` would search, plus the
+command to start it. The script never checks out a commit itself, so driving the
+bisect stays with whoever investigates history in Phase 2.
+
+Then analyze the captured context -- do not re-run the command or re-fetch git
+history: read the files in the traceback, trace the execution flow to the
+immediate cause (the line that fails), find the related tests and whether they
+pass, and check whether the same pattern exists elsewhere. Save the analysis to
+`{paths.context}` (from Step 0); the Phase 3 `--verify` gate requires it.
+
+Hand this reading to `general-purpose-opus` when the trace crosses many files or
+large logs whose detail you will not need afterwards: the subagent keeps that
+reading out of the main conversation and returns the findings. For example:
 
 ```
 Task tool:
-  subagent_type: "general-purpose"
+  subagent_type: "general-purpose-opus"
   prompt: |
-    Investigate this error in the codebase:
+    Analyze this reproduced error (already captured by repro.py):
 
     Error: {error message / stack trace}
-    Reproduction: {steps from user}
+    repro.py JSON: {exit_code, traceback, recent_commits, log_file}
 
     Tasks:
-    1. Try to reproduce the error:
-       - Run the failing command/test
-       - Capture full error output with stack trace
-    2. Analyze the error context:
-       - Read all files mentioned in the stack trace
-       - Trace the execution flow leading to the error
-       - Identify the immediate cause (what line throws/fails)
-    3. Gather surrounding context:
-       - Check recent git history for related changes: git log --oneline -20
-       - Look for related tests and whether they pass/fail
-       - Check if similar patterns exist elsewhere in the codebase
+    1. Read all files mentioned in the traceback; trace the execution flow
+       leading to the error and identify the immediate cause (what line fails).
+    2. Look for related tests and whether they pass/fail.
+    3. Check if similar patterns exist elsewhere in the codebase.
 
-    Use Bash, Glob, Grep, and Read tools to investigate thoroughly.
-
-    Save analysis to .claude/docs/research/troubleshoot-{issue}-context.md
+    Do not re-run the repro command or re-fetch git history.
+    Save analysis to `{paths.context}` (from Phase 1 Step 0).
     Return concise summary (5-7 key findings).
 ```
 
-### Step 2.5: Codex Initial Error Pattern Analysis
+### Step 2.5: Initial Hypotheses
 
-Consult Codex for initial hypothesis generation before creating the Bug Report:
+Rank candidate root causes by likelihood, each with the code area that would
+confirm or eliminate it. `references/debug-patterns.md` lists the usual
+categories (state mutation, boundary, concurrency, dependency, type/contract).
 
-```bash
-codex exec --model gpt-5.4 --sandbox read-only --full-auto "
+Optional Codex consult -- when the context analysis leaves no clear hypothesis,
+or the failure looks non-local (see "When Codex Adds Value"):
+
+```text
 Objective: Analyze this error and generate initial hypotheses for root cause.
 Context:
 - Error: {error message / stack trace}
-- Failing location: {file:line from Opus subagent analysis}
-- Execution flow: {call chain from Opus subagent analysis}
+- Failing location: {file:line from the context analysis}
+- Execution flow: {call chain from the context analysis}
 Constraints:
 - Focus on root cause categories (state mutation, boundary, concurrency, dependency, type/contract)
 - Rank hypotheses by likelihood
@@ -113,374 +169,242 @@ Output format:
 ## Hypotheses (ranked by likelihood)
 ## Investigation Plan (per hypothesis)
 ## Known Similar Patterns
-" 2>/dev/null
 ```
 
-Use Codex's analysis to strengthen the Initial Hypotheses section of the Bug Report.
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-initial.md --label troubleshoot-initial --sandbox read-only
+```
+
+If it ran, its analysis feeds the bug report's Initial Hypotheses and the
+OPTIONAL Codex Pattern Recognition section.
 
 ### Step 3: Create Bug Report
 
-Combine error details + codebase analysis + Codex initial hypotheses into a "Bug Report":
-
-```markdown
-## Bug Report: {issue}
-
-### Error
-- Message: {error message}
-- Location: {file:line}
-- Stack trace: {key frames}
-
-### Reproduction
-- Steps: {numbered list}
-- Reproducibility: {always / intermittent / environment-specific}
-
-### Immediate Context
-- Failing code: {file:line and surrounding logic}
-- Call chain: {caller -> ... -> failing function}
-- Recent changes: {relevant git commits}
-
-### Affected Area
-- Files involved: {list}
-- Related tests: {list with pass/fail status}
-
-### Initial Hypotheses (informed by Codex analysis)
-1. {Hypothesis A}: {brief reasoning} -- Codex confidence: {high/medium/low}
-2. {Hypothesis B}: {brief reasoning} -- Codex confidence: {high/medium/low}
-3. {Hypothesis C}: {brief reasoning} -- Codex confidence: {high/medium/low}
-
-### Codex Pattern Recognition
-- Error pattern: {Codex's classification of the error type}
-- Known similar patterns: {any patterns Codex identified}
-- Recommended investigation priority: {Codex's suggested order}
-```
-
-This bug report is passed to Phase 2 teammates as shared context.
-
----
-
-## Phase 2: DIAGNOSE (Agent Teams — Parallel)
-
-**Launch Root Cause Analyst and Impact Investigator in parallel via Agent Teams with bidirectional communication. Both teammates MUST consult Codex for deep reasoning tasks.**
-
-> Key difference from subagents: Teammates can communicate with each other.
-> Root Cause Analyst's findings change Impact Investigator's scope, and Impact Investigator's context informs root cause analysis.
-
-### Team Setup
-
-```
-Create an agent team for troubleshooting: {issue}
-
-Spawn two teammates:
-
-1. **Root Cause Analyst** — Uses Codex CLI as PRIMARY analysis engine for deep code reasoning
-   Prompt: "You are the Root Cause Analyst for bug: {issue}.
-
-   Your job: Identify the definitive root cause of this error through deep code analysis.
-   Codex CLI is your PRIMARY tool for reasoning about code behavior.
-
-   Bug Report:
-   {bug report from Phase 1}
-
-   Tasks:
-   1. Trace the execution flow step by step from entry point to error
-   2. Evaluate each hypothesis from the Bug Report:
-      - Gather evidence FOR and AGAINST each hypothesis
-      - Eliminate hypotheses that contradict the evidence
-   3. Identify the root cause (not just the symptom):
-      - What is the underlying defect?
-      - Why does it manifest as this specific error?
-      - Under what conditions does it trigger?
-   4. Propose fix approaches (at least 2 alternatives):
-      - Approach A: {description, pros, cons}
-      - Approach B: {description, pros, cons}
-      - Recommended approach with rationale
-
-   ## Codex Analysis Protocol (MANDATORY)
-
-   You MUST consult Codex for EACH of the following analysis tasks.
-   Do NOT skip Codex consultation — it is the primary reasoning engine for this role.
-
-   ### 1. Execution Flow Tracing
-   For complex control flow, consult Codex:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Trace the execution flow from {entry point} to {error location}.
-   Context:
-   - Entry point: {file:function}
-   - Error location: {file:line}
-   - Key intermediate functions: {list}
-   Constraints:
-   - Track state transformations at each step
-   - Identify where assumptions are violated
-   Output format:
-   ## Execution Flow (step by step)
-   ## State Transformations
-   ## Assumption Violations
-   ## Critical Decision Points
-   ' 2>/dev/null
-
-   ### 2. Hypothesis Evaluation
-   For each hypothesis, consult Codex to evaluate evidence:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Evaluate hypothesis \"{hypothesis}\" against collected evidence.
-   Context:
-   - Hypothesis: {description}
-   - Evidence FOR: {list}
-   - Evidence AGAINST: {list}
-   - Code context: {relevant code snippets}
-   Constraints:
-   - Apply logical reasoning, not pattern matching
-   - Consider alternative explanations for the evidence
-   Output format:
-   ## Verdict (CONFIRMED / ELIMINATED / INCONCLUSIVE)
-   ## Reasoning
-   ## Remaining Unknowns
-   ' 2>/dev/null
-
-   ### 3. Fix Approach Design
-   Consult Codex for trade-off analysis of fix alternatives:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Design and compare fix approaches for root cause: {root cause description}.
-   Context:
-   - Root cause: {description}
-   - Affected code: {file:line}
-   - Current behavior: {description}
-   - Desired behavior: {description}
-   Constraints:
-   - Propose at least 2 approaches
-   - Evaluate: correctness, minimal invasiveness, maintainability, performance
-   - Consider backward compatibility
-   Output format:
-   ## Approach A: {name}
-   ## Approach B: {name}
-   ## Comparison Matrix
-   ## Recommendation with Rationale
-   ' 2>/dev/null
-
-   ### 4. Fix Correctness Verification
-   Before finalizing, consult Codex to verify the proposed fix:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Verify that the proposed fix correctly resolves the root cause.
-   Context:
-   - Root cause: {description}
-   - Proposed fix: {description}
-   - Edge cases identified: {list}
-   Constraints:
-   - Check that the fix addresses the root cause, not just symptoms
-   - Verify behavior under all identified trigger conditions
-   - Check for new failure modes introduced by the fix
-   Output format:
-   ## Correctness Assessment (CORRECT / INCOMPLETE / INCORRECT)
-   ## Edge Case Coverage
-   ## New Failure Modes (if any)
-   ## Confidence Level
-   ' 2>/dev/null
-
-   Save analysis to .claude/docs/research/troubleshoot-{issue}-root-cause.md
-
-   Communicate with Impact Investigator teammate:
-   - Share root cause findings that expand the affected scope
-   - Request context about specific code paths or history
-   - Confirm or refute hypotheses based on shared evidence
-
-   IMPORTANT — Work Log:
-   When ALL your tasks are complete, write a work log file to:
-     .claude/logs/agent-teams/{team-name}/root-cause-analyst.md
-
-   Use this format:
-   # Work Log: Root Cause Analyst
-   ## Summary
-   (1-2 sentence summary of root cause finding)
-   ## Hypotheses Evaluated
-   - [confirmed/eliminated] {hypothesis}: {evidence}
-   ## Root Cause
-   - Defect: {description}
-   - Location: {file:line}
-   - Trigger condition: {when it occurs}
-   ## Proposed Fixes
-   - Approach A: {description} — {pros/cons}
-   - Approach B: {description} — {pros/cons}
-   - Recommended: {which and why}
-   ## Codex Consultations
-   - {question asked to Codex}: {key insight from response}
-   ## Communication with Teammates
-   - -> {recipient}: {summary of message sent}
-   - <- {sender}: {summary of message received}
-   ## Issues Encountered
-   - {issue}: {how it was resolved}
-   (If none, write 'None')
-   "
-
-2. **Impact Investigator** — Uses Opus with Git history, codebase search, WebSearch, and Codex for risk analysis
-   Prompt: "You are the Impact Investigator for bug: {issue}.
-
-   Your job: Determine the full scope and impact of this bug, and gather context for the fix.
-   Consult Codex for regression risk reasoning and fix safety analysis.
-
-   Bug Report:
-   {bug report from Phase 1}
-
-   Tasks:
-   1. Trace the bug's origin in git history:
-      - git log / git bisect to find the introducing commit
-      - What change caused this? Was it intentional?
-   2. Assess blast radius:
-      - What other code paths call the affected function?
-      - What features/users are impacted?
-      - Are there related bugs or similar patterns elsewhere?
-   3. Research external context:
-      - Is this a known issue in a dependency? (WebSearch)
-      - Are there upstream fixes or workarounds?
-      - Check issue trackers, changelogs, migration guides
-   4. Evaluate regression risk:
-      - What tests cover the affected area?
-      - What could break if we change this code?
-      - Are there downstream consumers to consider?
-
-   How to research:
-   - Use Git commands (git log, git blame, git bisect) for history
-   - Use Grep/Glob for codebase impact analysis
-   - Use WebSearch for external known issues:
-     WebSearch: '{library} {error message} issue fix'
-
-   ## Codex Risk Analysis Protocol (MANDATORY)
-
-   You MUST consult Codex for regression risk reasoning and fix safety analysis.
-
-   ### Regression Risk Reasoning
-   Consult Codex to evaluate what could break if the proposed change is applied:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Evaluate regression risk if {proposed change} is applied to {file:line}.
-   Context:
-   - Current behavior: {description}
-   - Proposed change: {description}
-   - Callers of affected function: {list}
-   - Existing test coverage: {description}
-   Constraints:
-   - Consider all callers and downstream consumers
-   - Identify implicit contracts that may be violated
-   - Assess backward compatibility impact
-   Output format:
-   ## Risk Assessment (HIGH / MEDIUM / LOW)
-   ## Affected Code Paths
-   ## Implicit Contracts at Risk
-   ## Recommended Safeguards
-   ' 2>/dev/null
-
-   ### Fix Safety Analysis
-   Consult Codex to verify the proposed fix does not introduce new issues:
-   codex exec --model gpt-5.4 --sandbox read-only --full-auto '
-   Objective: Analyze whether the proposed fix introduces new issues or side effects.
-   Context:
-   - Root cause: {from Root Cause Analyst}
-   - Proposed fix: {description}
-   - Blast radius: {affected code paths}
-   - Dependencies: {upstream/downstream}
-   Constraints:
-   - Check for new edge cases created by the fix
-   - Verify thread safety if applicable
-   - Check for performance implications
-   Output format:
-   ## Safety Assessment (SAFE / CAUTION / UNSAFE)
-   ## New Issues Identified
-   ## Side Effects
-   ## Mitigation Recommendations
-   ' 2>/dev/null
-
-   Save findings to .claude/docs/research/troubleshoot-{issue}-impact.md
-
-   Communicate with Root Cause Analyst teammate:
-   - Share git history context that informs root cause
-   - Share external findings (known issues, upstream fixes)
-   - Request clarification on which code paths to investigate
-
-   IMPORTANT — Work Log:
-   When ALL your tasks are complete, write a work log file to:
-     .claude/logs/agent-teams/{team-name}/impact-investigator.md
-
-   Use this format:
-   # Work Log: Impact Investigator
-   ## Summary
-   (1-2 sentence summary of impact assessment)
-   ## Git History
-   - Introducing commit: {hash} — {description}
-   - Related commits: {list}
-   ## Blast Radius
-   - Affected code paths: {list}
-   - Affected features/users: {list}
-   ## External Research
-   - {source}: {finding and relevance}
-   ## Regression Risk
-   - Existing test coverage: {description}
-   - Risk areas: {what could break}
-   ## Codex Risk Analysis
-   - Regression risk assessment: {Codex's verdict and reasoning}
-   - Fix safety assessment: {Codex's verdict and reasoning}
-   ## Communication with Teammates
-   - -> {recipient}: {summary of message sent}
-   - <- {sender}: {summary of message received}
-   ## Issues Encountered
-   - {issue}: {how it was resolved}
-   (If none, write 'None')
-   "
-
-Wait for both teammates to complete their tasks.
-```
-
-### Why Bidirectional Communication Matters for Debugging
-
-```
-Example interaction flow:
-
-Root Cause Analyst: "The error occurs because parse_config() returns None when key is missing"
-    -> Impact Investigator: "Checking git blame -- this was changed in commit abc123"
-    -> Impact Investigator: "Found 5 other callers of parse_config() that don't handle None"
-    -> Root Cause Analyst: "Expanding fix scope -- need to either fix callers or fix parse_config()"
-    -> Root Cause Analyst: "Codex recommends: fix parse_config() to raise KeyError instead of returning None"
-    -> Impact Investigator: "Codex risk analysis confirms: all 5 callers already have try/except for KeyError"
-    -> Root Cause Analyst: "Root cause confirmed. Codex verified fix correctness. Fix approach: restore KeyError in parse_config()"
-```
-
-Without Agent Teams, this discovery loop would require multiple sequential subagent rounds.
-
----
-
-## Phase 3: FIX PLAN & APPROVE (Codex Validation + Claude Lead)
-
-**Integrate Agent Teams diagnosis results, validate the fix plan with Codex, and request user approval.**
-
-### Step 1: Synthesize Diagnosis
-
-Read outputs from Phase 2:
-- `.claude/docs/research/troubleshoot-{issue}-root-cause.md` -- Root cause analysis
-- `.claude/docs/research/troubleshoot-{issue}-impact.md` -- Impact assessment
-
-### Step 1.5: Codex Fix Plan Validation
-
-Before presenting to the user, validate the fix plan with Codex:
+Combine error details + codebase analysis + initial hypotheses into a Bug Report following the template contract in `references/bug-report-template.md`. Save it to `{paths.bug_report}` (from Step 0), then validate it:
 
 ```bash
-codex exec --model gpt-5.4 --sandbox read-only --full-auto "
-Objective: Validate this fix plan for completeness and correctness.
-Context:
-- Root cause: {from Root Cause Analyst}
-- Proposed fix: {recommended approach}
-- Blast radius: {from Impact Investigator}
-- Fix tasks: {task list}
-Constraints:
-- Check for missing edge cases
-- Verify the fix addresses the root cause (not just symptoms)
-- Identify potential new issues the fix could introduce
-- Suggest additional test cases if needed
-Output format:
-## Validation Result (PASS / NEEDS_REVISION)
-## Missing Coverage
-## Potential New Issues
-## Additional Test Cases Recommended
-## Revised Task List (if needed)
-" 2>/dev/null
+python3 .claude/skills/_shared/validate_doc.py --contract bug-report --file {paths.bug_report}
 ```
 
-If Codex returns NEEDS_REVISION, update the fix plan before presenting to user.
+`references/bug-report-template.md` is the single source of truth for the
+required sections; the `bug-report` contract is pinned to that template by
+`tests/test_validate_doc.py`. Do not work from a section list retyped here.
+Exit 0 means every required section is present; exit 2 means one is missing,
+and the JSON `sections_missing` names it. Fill the gap before proceeding; exit 1
+means the file does not exist.
+
+Phase 2 works from this file (you after a compaction, or teammates), and Phase
+3's `--verify` gate requires it, so it must exist on disk, not only in this
+conversation.
+
+---
+
+## Phase 2: Diagnose
+
+Phase 2 produces two files whoever does the work, because the Phase 3
+`--verify` gate requires both:
+
+- `{paths.root_cause}` -- the execution flow from entry point to error and
+  where an assumption is violated; each hypothesis from the bug report with
+  evidence for and against and a verdict (confirmed / eliminated /
+  inconclusive); the root cause -- the underlying defect, its location, the
+  condition that triggers it, and why it surfaces as this error; and the fix
+  approaches compared on correctness, invasiveness, maintainability,
+  performance, and backward compatibility, with a recommendation. Compare at
+  least two approaches where more than one is viable: the diagnosis template's
+  Alternative Approaches Considered section reports them.
+- `{paths.impact}` -- the introducing commit and whether that change was
+  intentional (git log / blame / bisect); the blast radius: other callers,
+  affected features and users, the same pattern elsewhere; external context:
+  known issues in a dependency, upstream fixes or workarounds; and regression
+  risk: tests covering the affected area, implicit contracts, downstream
+  consumers.
+
+`references/debug-patterns.md` covers hypothesis testing, bisecting, and fix
+task granularity.
+
+### Who Diagnoses
+
+Diagnose directly by default. Split the work when it falls into independent
+threads that each need their own context and enough work to repay a
+teammate's start-up reading -- typically tracing the root cause through the
+code while another thread works through history, callers, and upstream issues;
+or several surviving hypotheses tested in parallel, one teammate per
+hypothesis, each also trying to disprove the others, which settles a
+deadlocked diagnosis faster than testing them in turn.
+
+### Agent Team Option
+
+Divide the team by the context each thread needs. One common split, as an
+example rather than a fixed roster (in a split by hypothesis, the lead merges
+the teammates' findings into the two Phase 2 files):
+
+| Teammate | Owns | Writes |
+|----------|------|--------|
+| Root Cause Analyst | Execution flow, hypotheses, root cause, fix approaches | `{paths.root_cause}`; log `{paths.team_dir}root-cause-analyst.md` |
+| Impact Investigator | Git history and bisect, blast radius, external issues (WebSearch), regression risk | `{paths.impact}`; log `{paths.team_dir}impact-investigator.md` |
+
+Create an agent team named `{team_name}` and give each teammate:
+
+- the slug, the bug report at `{paths.bug_report}`, what it owns, and its
+  output file and log path;
+- which teammate to message when a finding changes that teammate's scope
+  (e.g. a root cause in `parse_config()` returning `None` sends the
+  investigator to the other callers that do not handle `None`, and what it
+  finds there decides whether the fix belongs in `parse_config()` or its
+  callers);
+- the pointer to "When Codex Adds Value" in `.claude/skills/troubleshoot/SKILL.md`,
+  and the work log requirement below.
+
+**Work log.** Each teammate writes its log once its tasks are complete, to
+`{paths.team_dir}{teammate-name}.md`, per the shared format
+`.claude/skills/_shared/work-log-format.md`. Keep all five core sections,
+`## Tasks Completed` included -- the Lead validates the logs with
+`validate_doc.py --contract work-log`, which rejects a log that drops one, and
+`/checkpointing` embeds them. Role-specific sections go between
+`## Tasks Completed` and `## Communication with Teammates`, in this order for
+the example roles (another split picks sections that fit its thread):
+
+- `root-cause-analyst.md`: `## Hypotheses Evaluated` ([confirmed/eliminated]
+  hypothesis: evidence), `## Root Cause` (defect, `file:line`, trigger
+  condition), `## Proposed Fixes` (approaches with pros/cons, and the
+  recommended one with why), `## Codex Consultations` (question: key insight,
+  or `None`).
+- `impact-investigator.md`: `## Git History` (introducing commit, related
+  commits), `## Blast Radius` (affected code paths, features/users),
+  `## External Research` (source: finding and relevance), `## Regression Risk`
+  (existing coverage, what could break), `## Codex Consultations` (question:
+  key insight, or `None`).
+
+### Optional Codex Consults
+
+Use these when one of the conditions in "When Codex Adds Value" holds for the
+thread at hand; otherwise the owner of the thread does the analysis itself.
+
+**Execution flow tracing** -- for control flow you cannot follow with
+confidence:
+
+```text
+Objective: Trace the execution flow from {entry point} to {error location}.
+Context:
+- Entry point: {file:function}
+- Error location: {file:line}
+- Key intermediate functions: {list}
+Constraints:
+- Track state transformations at each step
+- Identify where assumptions are violated
+Output format:
+## Execution Flow (step by step)
+## State Transformations
+## Assumption Violations
+## Critical Decision Points
+```
+
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-flow.md --label troubleshoot-flow --sandbox read-only
+```
+
+**Hypothesis evaluation** -- when evidence does not separate the surviving
+hypotheses:
+
+```text
+Objective: Evaluate hypothesis "{hypothesis}" against collected evidence.
+Context:
+- Hypothesis: {description}
+- Evidence FOR: {list}
+- Evidence AGAINST: {list}
+- Code context: {relevant code snippets}
+Constraints:
+- Apply logical reasoning, not pattern matching
+- Consider alternative explanations for the evidence
+Output format:
+## Verdict (CONFIRMED / ELIMINATED / INCONCLUSIVE)
+## Reasoning
+## Remaining Unknowns
+```
+
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-hypothesis.md --label troubleshoot-hypothesis --sandbox read-only
+```
+
+**Fix approach design** -- when the trade-off between fixes is not clear-cut:
+
+```text
+Objective: Design and compare fix approaches for root cause: {root cause description}.
+Context:
+- Root cause: {description}
+- Affected code: {file:line}
+- Current behavior: {description}
+- Desired behavior: {description}
+Constraints:
+- Propose at least 2 approaches
+- Evaluate: correctness, minimal invasiveness, maintainability, performance
+- Consider backward compatibility
+Output format:
+## Approach A: {name}
+## Approach B: {name}
+## Comparison Matrix
+## Recommendation with Rationale
+```
+
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-fix-design.md --label troubleshoot-fix-design --sandbox read-only
+```
+
+**Regression risk** -- when the affected code has many callers or implicit
+contracts you cannot enumerate:
+
+```text
+Objective: Evaluate regression risk if {proposed change} is applied to {file:line}.
+Context:
+- Current behavior: {description}
+- Proposed change: {description}
+- Callers of affected function: {list}
+- Existing test coverage: {description}
+Constraints:
+- Consider all callers and downstream consumers
+- Identify implicit contracts that may be violated
+- Assess backward compatibility impact
+Output format:
+## Risk Assessment (HIGH / MEDIUM / LOW)
+## Affected Code Paths
+## Implicit Contracts at Risk
+## Recommended Safeguards
+```
+
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-regression.md --label troubleshoot-regression --sandbox read-only
+```
+
+Checking the chosen fix for correctness and new failure modes happens once, on
+the finished plan, in Phase 3 Step 3.
+
+---
+
+## Phase 3: Fix Plan & Approval
+
+### Step 1: Gate on the Diagnosis Artifacts
+
+Gate Phase 3 on the Phase 1/2 artifacts **before** reading anything, so a
+diagnosis thread that stopped early cannot be mistaken for one that finished:
+
+```bash
+python3 .claude/skills/_shared/workspace.py --skill troubleshoot --slug {slug} --verify
+```
+
+It exits 0 when `bug_report`, `context`, `root_cause`, and `impact` are all present and non-trivial; exit 2 means one is missing or empty (read `verify.missing` / `verify.empty`).
+
+If you ran a team, also check the teammate logs -- a teammate reporting
+completion is a self-report, and this command is the check:
+
+```bash
+python3 .claude/skills/_shared/validate_doc.py --contract work-log \
+  --dir {paths.team_dir} --expect-files {N}
+```
+
+`{N}` is the number of teammates you spawned. It exits 0 only when every log exists and satisfies the work-log contract; exit 2 means a log is missing (`error: "expected N files, found M"`) or malformed (`files_failed > 0`, with `sections_missing` per file). Resolve every gap before continuing.
+
+Then read `{paths.root_cause}` and `{paths.impact}`.
 
 ### Step 2: Create Fix Plan
 
@@ -494,111 +418,167 @@ Create task list using TodoWrite:
 }
 ```
 
-Task breakdown should follow `references/debug-patterns.md`.
+Size the tasks as `references/debug-patterns.md` describes.
 
 Typical fix task structure:
 1. **Write failing test** -- Reproduce the bug as a test case
 2. **Apply fix** -- Implement the root cause fix
-3. **Verify fix** -- Confirm the failing test now passes
-4. **Check regressions** -- Run full test suite
+3. **Verify fix** -- Re-run the original repro command with the expectation
+   asserted by the script rather than read by eye, and with its own label so the
+   Phase 1 failure log survives:
+
+   ```bash
+   python3 .claude/skills/troubleshoot/repro.py "<repro-command>" \
+     --label {slug}-fix-verify --expect-exit 0
+   ```
+
+   Exit `0` is the verification. Exit `2` means the fix is **not** verified
+   (`error: "expected exit 0, got N"`); exit `3` means it timed out and nothing
+   was verified at all. Do not report a verified fix on any exit code but `0`.
+4. **Check regressions** -- Run the quality gates:
+
+   ```bash
+   bash .claude/skills/_shared/verify.sh
+   ```
+
+   Read the JSON: `overall` is `pass` / `fail` / `no_gates`. Exit `0` is a pass; exit **`2`** is a gate failure *or* `no_gates` -- inspect `log_file` and the per-tool `tools` object. `no_gates` means zero gates actually ran, which is a contract violation, not a pass: fall back to the project's own verification commands and confirm manually, and pass `--allow-no-gates` only when you have done so deliberately. Quote the `tools` object rather than re-typing each status, so a `skipped` gate is never reported as a pass.
 5. **Fix collateral damage** -- Address blast radius items (if any)
 
-### Step 3: Update CLAUDE.md
+### Step 3: Check the Fix Plan
 
-Add bug context to CLAUDE.md for cross-session persistence:
+This is the diagnosis's completion check, run once on the finished plan before
+the user sees it. The plan passes when:
 
-```markdown
----
+- it fixes the root cause under every trigger condition in
+  `{paths.root_cause}`, not only the reported symptom;
+- its first task is a test that fails for the bug's actual reason;
+- it verifies with `repro.py --expect-exit 0` and the quality gates (tasks 3-4);
+- it covers the blast radius items in `{paths.impact}`;
+- it introduces no failure mode you can name: new edge cases, thread safety,
+  performance, side effects on callers.
 
-## Current Bug Fix: {issue}
+Revise the plan until it passes. The diagnosis's Fix Plan heading records
+whether it passed as drafted (PASS) or was revised (NEEDS_REVISION, with what
+changed).
 
-### Context
-- Error: {1-2 sentence summary}
-- Root cause: {description}
-- Affected files: {list}
+A Codex review of the plan is optional. Offer or run it when the fix touches
+concurrent, security-sensitive, or persisted-data code, when its regression
+risk is not bounded, or when the user asked:
 
-### Fix Approach
-- {Recommended approach from Root Cause Analyst}
-
-### Codex Validation
-- Validation result: {PASS / NEEDS_REVISION}
-- Additional test cases: {from Codex validation}
-
-### Regression Risks
-- {Key risks from Impact Investigator}
-- {Codex risk assessment summary}
-
-### Decisions
-- {Decision 1}: {rationale}
-- {Decision 2}: {rationale}
+```text
+Objective: Validate this fix plan for completeness and correctness.
+Context:
+- Root cause: {from the root cause analysis}
+- Proposed fix: {recommended approach}
+- Blast radius: {from the impact assessment}
+- Fix tasks: {task list}
+Constraints:
+- Verify the fix addresses the root cause (not just symptoms) under every trigger condition
+- Check for missing edge cases
+- Identify potential new issues the fix could introduce (side effects, thread safety, performance)
+- Suggest additional test cases if needed
+Output format:
+## Validation Result (PASS / NEEDS_REVISION)
+## Missing Coverage
+## Potential New Issues
+## Additional Test Cases Recommended
+## Revised Task List (if needed)
 ```
 
-### Step 4: Present to User
-
-Present the diagnosis and fix plan to the user:
-
-```markdown
-## Diagnosis Report: {issue}
-
-### Error Reproduction
-{Reproduction result -- confirmed / partially confirmed / could not reproduce}
-
-### Root Cause (Root Cause Analyst + Codex)
-- **Defect**: {description of the underlying defect}
-- **Location**: `{file}:{line}`
-- **Trigger**: {conditions under which the error occurs}
-- **Evidence**: {key evidence supporting this conclusion}
-- **Codex confidence**: {Codex's assessment of root cause certainty}
-
-### Impact Assessment (Impact Investigator + Codex)
-- **Blast radius**: {affected code paths and features}
-- **Introducing commit**: {hash and description, if identified}
-- **External context**: {known issues, upstream fixes if any}
-- **Regression risk**: {what could break during fix}
-- **Codex risk assessment**: {Codex's regression risk verdict}
-
-### Fix Plan ({N} tasks) -- Codex Validated: {PASS / NEEDS_REVISION}
-1. Write failing test to reproduce the bug
-2. {Fix task -- the core fix}
-3. {Additional fix tasks from blast radius}
-4. {Additional test cases recommended by Codex}
-5. Run full test suite for regression check
-
-### Alternative Approaches Considered
-- **Approach A**: {description} -- {why chosen / not chosen}
-- **Approach B**: {description} -- {why chosen / not chosen}
-
-### Next Steps
-1. Shall we proceed with this fix plan?
-2. After approval, start fix implementation with `/team-implement`
-3. After implementation, run regression review with `/team-review`
-
----
-Shall we proceed with this fix plan?
+```bash
+python3 .claude/skills/_shared/codex_consult.py --prompt-file .claude/logs/codex/prompt-troubleshoot-plan-validation.md --label troubleshoot-plan-validation --sandbox read-only
 ```
+
+If it returns NEEDS_REVISION, update the fix plan before presenting it.
+
+### Step 4: Update Shared State
+
+Add bug context to `.claude/STATE.md` for cross-session persistence using the
+shared writer script and `.claude/rules/agent-state.md`.
+
+**Gather these fields** from the diagnosis:
+
+- **Context**: Error summary, Root cause, Affected files
+- **Fix Approach**: The recommended approach
+- **Plan Check**: Result + additional test cases
+- **Regression Risks**: Key risks from the impact assessment
+- **Decisions** with rationale
+
+**Write the input JSON** to `{paths.state_input}` (from Phase 1 Step 0):
+
+```json
+{
+  "title": "{slug}",
+  "sections": [
+    {"heading": "Context", "content": "- Error: ...\n- Root cause: ...\n- Affected files: ..."},
+    {"heading": "Fix Approach", "content": "- {approach}"},
+    {"heading": "Regression Risks", "content": "- {risks}"},
+    {"heading": "Decisions", "content": "- {Decision 1}: {rationale}"}
+  ]
+}
+```
+
+**Run dry-run**, review the preview, then apply:
+
+```bash
+python3 .claude/skills/_shared/append_state_block.py \
+  --type bug-fix --input {paths.state_input}
+# Review the preview file path in the JSON output, then:
+python3 .claude/skills/_shared/append_state_block.py \
+  --type bug-fix --input {paths.state_input} --apply
+```
+
+Verify `"ok": true` and `"progress_tracker_preserved": true` in the output.
+Exit code 2 means the state structure is invalid; stop before writing.
+
+### Step 5: Present to User
+
+Compose the diagnosis and fix plan following the template contract in
+`references/diagnosis-template.md`. Write the composed presentation to
+`{paths.diagnosis}` (resolved in Phase 1 Step 0, never hand-built) and validate
+its structure before presenting it:
+
+```bash
+python3 .claude/skills/_shared/validate_doc.py --contract diagnosis \
+  --file {paths.diagnosis}
+python3 .claude/skills/_shared/workspace.py --skill troubleshoot \
+  --slug {slug} --verify --require diagnosis
+```
+
+`references/diagnosis-template.md` is the section source of truth (the
+`diagnosis` contract is pinned to it by `tests/test_validate_doc.py`). Exit 0
+means every required section is present; exit 2 means one is missing and
+`sections_missing` names it -- most often `Alternative Approaches Considered`,
+the section a rushed presentation drops. Then present the validated document to
+the user. Structure is all this gate checks: whether the diagnosis is *correct*
+remains the plan check in Step 3 plus the user's approval.
+
+Implementation starts only after the user approves the plan, through
+`/team-execute`.
 
 ---
 
 ## Output Files
 
+Paths resolved once in Phase 1 Step 0 (`.claude/skills/_shared/workspace.py --skill troubleshoot`):
+
 | File | Author | Purpose |
 |------|--------|---------|
-| `.claude/docs/research/troubleshoot-{issue}-context.md` | Opus Subagent | Initial error context analysis |
-| `.claude/docs/research/troubleshoot-{issue}-root-cause.md` | Root Cause Analyst | Root cause analysis (Codex-driven) |
-| `.claude/docs/research/troubleshoot-{issue}-impact.md` | Impact Investigator | Impact assessment (with Codex risk analysis) |
-| `CLAUDE.md` (updated) | Lead | Cross-session bug fix context |
+| `{paths.bug_report}` | Lead | Bug Report (Phase 1 synthesis) |
+| `{paths.context}` | Lead or `general-purpose-opus` | Initial error context analysis |
+| `{paths.root_cause}` | Lead or root-cause teammate | Root cause analysis |
+| `{paths.impact}` | Lead or impact teammate | Impact assessment |
+| `{paths.team_dir}*.md` | Teammates | Work logs (only when a team ran) |
+| `.claude/STATE.md` (updated) | Lead | Cross-session bug fix context |
 | Task list (internal) | Lead | Fix implementation tracking |
 
----
+Run artifacts under `.claude/logs/`, keyed by `{slug}` so successive runs do not
+overwrite each other. The repro logs are not part of `--verify`; the diagnosis is
+checkable on demand with `--require diagnosis` (it is not a default required key,
+because in Phases 1-2 it does not exist yet):
 
-## Tips
-
-- **Codex-first**: Every phase consults Codex. This is intentional -- Codex excels at deep code reasoning and pattern recognition that complements Opus's broad context analysis
-- **Codex for hypothesis testing**: When hypotheses conflict, ask Codex to evaluate evidence for each. Codex is better at logical reasoning about code behavior than pattern matching
-- **Phase 1**: Opus subagent (1M context) reproduces the error and gathers full context, then Codex generates initial hypotheses, while Claude collects details from the user
-- **Phase 2**: Agent Teams bidirectional communication allows Root Cause Analyst (Codex-driven) and Impact Investigator (Opus + Codex) to converge on the true root cause
-- **Phase 3**: Codex validates the fix plan before presenting to user. After approval, proceed to implementation with `/team-implement`
-- **Competing Hypotheses**: If Phase 2 yields inconclusive results, consider spawning additional teammates with adversarial hypotheses (see `/team-review` competing hypotheses pattern)
-- **Quick bugs**: For obvious single-file bugs, skip this skill and fix directly -- use this skill for non-trivial bugs where root cause is unclear
-- **Ctrl+T**: Toggle task list display
-- **Shift+Up/Down**: Navigate between teammates (when using Agent Teams)
+| File | Author | Purpose |
+|------|--------|---------|
+| `.claude/logs/troubleshoot-repro-{slug}-initial.log` | `repro.py` | Phase 1 failure capture |
+| `.claude/logs/troubleshoot-repro-{slug}-fix-verify.log` | `repro.py` | Phase 3 fix-verification capture |
+| `{paths.diagnosis}` | Lead | Phase 3 presentation, validated with `--contract diagnosis` and `--require diagnosis` |

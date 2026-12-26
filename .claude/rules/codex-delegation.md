@@ -1,6 +1,9 @@
 # Codex Delegation Rule
 
-**Codex CLI handles planning, design, and complex code implementation.**
+Codex CLI is the peer for planning, design, and complex implementation. This
+rule says when Codex specifically adds value; whether to hand work off at all
+is `.claude/rules/delegation.md`, and installation, model policy, and version
+checks are in the codex-system skill.
 
 ## Two Roles of Codex
 
@@ -18,22 +21,38 @@
 - Advanced refactoring
 - Multi-step implementation tasks
 
-## Delegation Decision
+## When Codex Adds Value
 
-Default to Codex-first delegation for development tasks.
+A consult is a full round trip: Codex reads the context again and its answer
+must still be checked. It pays when a second, independent model is likely to
+catch what the main agent would miss, or to do a large piece of work in
+parallel:
 
-Consult Codex when **any** of these apply (recommended default):
+- A design or architecture decision with lasting consequences, or a new seam
+  other code will depend on (module boundary, shared/core code, public
+  interface), where an independent review is worth the wait.
+- A security-sensitive change (auth, input validation, crypto, permissions) or
+  concurrent/asynchronous code, where failures are non-local.
+- A diagnosis that has stalled: the root cause is still unproven after the main
+  agent's own investigation, or two fix attempts have failed.
+- A large, well-specified implementation that can run while the main agent
+  does other work.
+- The user asks for Codex, or for a comparison of approaches.
 
-- Design/architecture decisions are involved.
-- Change spans 2+ files with behavior impact.
-- Root cause is unclear.
-- User requests comparison/trade-off analysis.
-- You need a step-by-step implementation plan.
-- You are unsure and want a safe implementation direction.
+Work without Codex when:
 
-Skip Codex only for obvious one-file tiny edits.
+- The edit is small and its location and effect are known (typos, one-file
+  fixes).
+- The task simply follows explicit user instructions.
+- The work is a git operation, a test run, or lint.
+- **Routine, well-scoped implementation** → do it directly or use `general-purpose-sonnet`
+- **Difficult implementation** (ambiguous architecture, cross-cutting invariants,
+  security/concurrency/data-integrity risk, or repeated failure) → `general-purpose-opus`
+- **Codebase analysis** → `general-purpose-opus` (Opus 1M context)
+- **External information retrieval / web research** → `general-purpose-opus` (WebSearch/WebFetch)
+- **Report drafting from supplied sources, video content reading, Japanese prose polishing** → `antigravity-delegate` (any code, design, debugging, or review aspect still goes to Codex)
 
-## Prompt Contract (Always Include)
+## Prompt Contract
 
 1. Objective (single sentence)
 2. Constraints (style, limits, forbidden approaches)
@@ -45,120 +64,40 @@ Detailed templates: `@.claude/docs/CODEX_HANDOFF_PLAYBOOK.md`
 
 ## How to Consult
 
-### Subagent Pattern (Recommended)
-
-```
-Task tool parameters:
-- subagent_type: "general-purpose"
-- run_in_background: true (for parallel work)
-- prompt: |
-    Consult Codex about: {topic}
-
-    codex exec --model gpt-5.4 --sandbox read-only --full-auto "
-    Objective: {single-sentence objective}
-    Constraints:
-    - {constraint 1}
-    Relevant files:
-    - {file paths}
-    Acceptance checks:
-    - {commands}
-    Output format:
-    ## Analysis
-    ## Recommendation
-    ## Implementation Plan
-    ## Risks
-    ## Next Steps
-    " 2>/dev/null
-
-    Return CONCISE summary (key recommendation + rationale).
-```
-
-### Direct Call (Short questions only)
-
-```bash
-codex exec --model gpt-5.4 --sandbox read-only --full-auto "Objective: {brief question}" 2>/dev/null
-```
-
-### Having Codex Implement Code
-
-```bash
-codex exec --model gpt-5.4 --sandbox workspace-write --full-auto "
-Objective: Implement {detailed implementation task}
-Constraints:
-- Follow existing project conventions
-- Keep diffs minimal
-Relevant files:
-- {file paths}
-Acceptance checks:
-- {commands}
-Output format:
-## Changes Made
-## Validation
-## Remaining Risks
-" 2>/dev/null
-```
-
-### Sandbox Modes
-
-| Mode | Sandbox | Use Case |
-|------|---------|----------|
-| Analysis | `read-only` | Design review, debugging, trade-off analysis |
-| Implementation | `workspace-write` | Implementation, fixes, refactoring |
-
+Exec syntax, subagent/direct patterns, implementation calls, and the sandbox-modes table: see the **codex-system skill** (`.claude/skills/codex-system/SKILL.md`) — this rule covers only *when* to delegate.
 
 ## Codex Plugin for Claude Code (codex-plugin-cc)
 
-The `openai/codex-plugin-cc` plugin provides structured Codex workflows directly as Claude Code slash commands.
+Plugin slash commands (`/codex:review`, `/codex:rescue`, job management) and plugin-vs-CLI guidance: see the codex-system skill.
 
-### Plugin vs Direct CLI
+## Sol Guardrails
 
-| Use Case | Recommended Method | Why |
-|----------|-------------------|-----|
-| Code review | `/codex:review` | Structured review with background support |
-| Adversarial/design review | `/codex:adversarial-review` | Steerable challenge review |
-| Task delegation | `/codex:rescue` | Background jobs with status tracking |
-| Job management | `/codex:status`, `/codex:result`, `/codex:cancel` | Built-in job lifecycle |
-| Planning & design | `codex exec --sandbox read-only` | Ad-hoc queries with prompt control |
-| Complex implementation | `codex exec --sandbox workspace-write` | Full sandbox control |
+A Codex (Sol-tier) run has full access and no approval step, so its completion
+report is checked before it is trusted:
 
-### Plugin Commands
+1. **Run acceptance checks** -- execute every validation command from the
+   original prompt contract and confirm they pass.
+2. **Inspect the diff** -- review `git diff --stat` / `git diff` for:
+   - Unapproved deletions (files or significant code removed without
+     justification).
+   - Out-of-scope changes (files modified that were not part of the task).
+   - Stub or placeholder completions (`pass`, `TODO`, `NotImplementedError`
+     left where real logic was requested).
+3. **Watch for cheating patterns** -- reject completion if:
+   - Tests were deleted, skipped (`@pytest.mark.skip`), or weakened
+     (assertions removed/loosened) to make the suite pass.
+   - Exceptions silently swallowed (bare `except: pass` or equivalent).
+   - Hardcoded return values substituted for real implementation logic.
 
-```bash
-# Code review (current changes or branch diff)
-/codex:review
-/codex:review --base main
-/codex:review --background
+**On failure**: report the specific failure(s) with evidence to the user,
+then re-delegate at most once with the original prompt plus failure context.
+If the second attempt also fails, halt and ask the user how to proceed.
 
-# Adversarial review (challenge design decisions)
-/codex:adversarial-review
-/codex:adversarial-review --background look for race conditions
-
-# Delegate a task to Codex
-/codex:rescue investigate why the tests started failing
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky test
-/codex:rescue --background investigate the regression
-
-# Job management
-/codex:status
-/codex:result
-/codex:cancel
-```
-
-### When to Prefer Plugin
-
-- **Code review before shipping** → `/codex:review` or `/codex:adversarial-review`
-- **Delegating investigation/fix** → `/codex:rescue`
-- **Background work with status tracking** → Plugin commands with `--background`
-
-### When to Prefer Direct CLI
-
-- **Ad-hoc design questions** → `codex exec` with custom prompt
-- **Implementation with sandbox control** → `codex exec --sandbox workspace-write`
-- **Subagent pattern** → `codex exec` via general-purpose subagent
+Canonical definition: `.claude/rules/cli-contract.md` section "Guardrails
+(Completion Verification)".
 
 ## Language Protocol
 
-1. Ask Codex in **English**
-2. Receive response in **English**
-3. Execute based on advice
-4. Report to user in **English**
+Ask Codex in English and read its answer in English. The user-facing report
+follows `AGENTS.md` `## Conventions` for language and
+`.claude/rules/language.md` `## Response Style` for how that reply reads.
