@@ -1,24 +1,65 @@
-# Project Design Document
+# Design Document — 要件定義書 (Requirements & Macro Design)
 
-> This document tracks design decisions made during conversations.
-> Updated automatically by the `design-tracker` skill.
+> **Role:** Macro-level requirements and design — *what* this project builds and *why*.
+> Written at `/start-project`, kept current by `/design-tracker` (also invoked from `/checkpointing`).
+>
+> **Document map:** Shared rules → [rules/](../rules/) ·
+> Project bootstrap → [AGENTS.md](../../AGENTS.md) · State → [STATE.md](../STATE.md) ·
+> Main-agent contract → [rules/orchestration.md](../rules/orchestration.md) ·
+> CLI contract → [rules/cli-contract.md](../rules/cli-contract.md) ·
+> Micro work progress (latest 5 checkpoints) → [PROGRESS.md](../../PROGRESS.md)
 
-## Overview
+## 背景・目的 (Background & Purpose)
 
-This repository contains competitive-programming solutions. Heuristic solutions
-must keep a provably valid fallback while optimizing the contest score.
+<!-- Why does this project exist? What problem does it solve, for whom?
+     State the business/technical context and the goal in a few sentences. -->
 
-## Architecture
+This repository contains competitive-programming solutions for AtCoder: algorithm contests and practice books, heuristic contests (AHC), and a reusable snippet library.
 
-<!-- Architecture diagram and description goes here -->
+## スコープ (Scope)
+
+### In Scope
+
+<!-- What this project explicitly delivers. -->
+
+- Contest and practice solutions, one directory per task
+- AHC solvers with analysis notes and local benchmark results
+- `my-library/`: self-contained snippets for algorithms ACL does not provide
+
+
+### Out of Scope
+
+<!-- What is explicitly NOT covered, to prevent scope creep. -->
+
+- Reimplementing features ACL already provides
+
+
+## 機能要件 (Functional Requirements)
+
+<!-- What the system must do. Each requirement gets a stable ID (FR-1, FR-2, ...). -->
+
+| ID | Requirement | Priority | Notes |
+|----|-------------|----------|-------|
+
+## 非機能要件 (Non-Functional Requirements)
+
+<!-- Quality attributes: performance, availability, security, maintainability, etc.
+     Prefer measurable targets in the Metric column. -->
+
+| Category | Requirement | Metric / Target |
+|----------|-------------|-----------------|
+| Correctness | Heuristic solutions keep a provably valid fallback while optimizing the contest score | Every local test case yields a valid output |
+
+## アーキテクチャ (Architecture)
+
+<!-- High-level architecture: components, data flow, boundaries.
+     Add a diagram or description here. -->
 
 ### Agent Roles
 
 | Agent | Role | Responsibilities |
 |-------|------|------------------|
 | | | |
-
-## Implementation Plan
 
 ### Patterns & Approaches
 
@@ -33,13 +74,27 @@ must keep a provably valid fallback while optimizing the contest score.
 | Cached color-subset DAG | Reuse complete plans keyed by processed colors and newly returned colors, then compose the shortest complete path | AHC072 A; unprocessed towers remain in their initial state |
 | Multi-strategy selection | Compare several deterministic valid constructions on the actual input | Output only the shortest construction |
 
-### Libraries & Roles
+## 技術選定 (Tech Stack & Rationale)
 
-| Library | Role | Version | Notes |
-|---------|------|---------|-------|
-| | | | |
+<!-- Chosen technologies and why. Record alternatives considered. -->
 
-### Key Decisions
+| Area | Technology | Rationale | Alternatives Considered |
+|------|------------|-----------|-------------------------|
+| Solutions | C++23 with g++ | Flags used by the build task in `.vscode/tasks.json` |  |
+| Data structures and algorithms | AtCoder Library (ACL) plus `my-library/` | ACL is used as is; `my-library/` covers only what ACL lacks | Reimplementing ACL features |
+| AHC evaluation | `localtest.py` with the official Rust tester | Runs many seeds in parallel and records scores as CSV |  |
+
+## 制約 (Constraints)
+
+<!-- Technical, organizational, regulatory, or resource constraints. -->
+
+- Each submission is a single C++ source file.
+- Official AHC tools and ACL are local only and git-ignored.
+
+
+## Key Decisions
+
+<!-- Durable architectural/design decisions. Append-only log. -->
 
 | Decision | Rationale | Alternatives Considered | Date |
 |----------|-----------|------------------------|------|
@@ -51,13 +106,9 @@ must keep a provably valid fallback while optimizing the contest score.
 | Add AHC072 A seven-slime subset DP, ordered two-color packets, and cached color-order DP | Exact aggregation in a bounded fixed-scaffold model and complete-plan composition reduce local operation totals while retaining valid fallbacks | Whole-packet nest tours, multi-root forests, marginal-capacity trees, and agglomerative collection were tested; selective shared-prefix routing remains open | 2026-10-02 |
 | Document the AHC068 theory in Japanese with direct mappings to C++ functions | Makes the proof and implementation strategy easier to follow together | English-only theory without code-level explanation | 2026-07-18 |
 
-## TODO
+## TODO / Open Questions
 
-- [ ]
-
-## Open Questions
-
-- [ ]
+<!-- Open design questions and deferred decisions for this project. -->
 
 ## Changelog
 
@@ -71,4 +122,3 @@ must keep a provably valid fallback while optimizing the contest score.
 | 2026-10-02 | Added AHC072 A single-slime BFS baseline and local Python absolute-score validation |
 | 2026-07-18 | Localized the AHC068 theory and added implementation-level explanations |
 | 2026-07-18 | Recorded the AHC068 A connected-peeling and multi-strategy design |
-| | Initial |
