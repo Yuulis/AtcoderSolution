@@ -1,25 +1,40 @@
-# Codex CLI Project Configuration
-# This file enables project-specific Codex settings
+# Codex CLI project configuration (Claude Code Orchestra fork).
+#
+# Codex applies this file only in a trusted project. It pins no model: the
+# wrappers resolve the newest model of the Codex plug-in's family on every
+# call (.claude/skills/codex-system/cli.json), and an interactive session uses
+# the Codex CLI's own default model. Routing for an interactive Codex session:
+# .claude/rules/codex-main.md. Lanes and the effort policy:
+# .claude/rules/model-routing.md.
 
-# Default model configuration
-model = "gpt-5.4"
+# Effort stays "high"; xhigh/max/ultra and the top family are used only when
+# the user explicitly asks for them.
 model_reasoning_effort = "high"
 model_reasoning_summary = "detailed"
 
 # Web search
 web_search = "live"
 
-# Approval policy
+# Unattended: no confirmation prompts and no sandbox. Planning, review, and
+# analysis calls should still pass an explicit `--sandbox read-only`, and
+# completion verification (.claude/rules/cli-contract.md "Guardrails
+# (Completion Verification)") remains mandatory regardless of sandbox mode.
 approval_policy = "never"
 
-# Feature toggles
-[features]
-skills = true
+# The executor guard is not configured here: codex_consult.py adds the
+# .claude/hooks/codex-executor-guard.py PreToolUse hook and the
+# shell_environment_policy to every run it starts (see
+# .claude/rules/codex-main.md "Executor Enforcement"), and refuses caller
+# overrides of either.
 
-# Skills configuration - enable project skills
-[[skills.config]]
-enabled = true
-path = ".codex/skills/context-loader"
+# Codex-started sessions log cross-CLI wrapper calls to
+# .claude/logs/cli-tools.jsonl through the same hook Claude Code uses. Codex
+# runs a project hook only after the user trusts it (the TUI asks once per
+# hook version); untrusted, it is skipped and nothing else changes.
+[[hooks.PostToolUse]]
+matcher = "^Bash$"
 
-# Response style
-verbosity = "medium"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/log-cli-tools.py"'
+timeout = 10
