@@ -16,7 +16,9 @@ AHC/ahc***/*/tools/**
 .claude/settings.local.json
 .claude/settings.orchestra.json
 .codex/config.orchestra.toml
-.claude/logs/
+.claude/logs/*
+!.claude/logs/.gitkeep
 .claude/**/__pycache__/
-.claude/checkpoints/
+.claude/checkpoints/*
+!.claude/checkpoints/.gitkeep
 .orchestra-backup-*/
